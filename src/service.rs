@@ -8,6 +8,8 @@ use crate::{
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
 };
+#[cfg(feature = "clipboard")]
+use crate::clipboard::ClipboardService;
 use futures::StreamExt;
 use hickory_resolver::ResolveError;
 use lan_mouse_ipc::{
@@ -70,6 +72,8 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    #[cfg(feature = "clipboard")]
+    clipboard: Option<ClipboardService>,
 }
 
 #[derive(Debug)]
@@ -113,6 +117,25 @@ impl Service {
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
         let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
 
+        // clipboard service
+        #[cfg(feature = "clipboard")]
+        let clipboard = if config.clipboard_sharing() {
+            let clipboard_port = config.port() + 1;
+            match ClipboardService::new(&cert, clipboard_port, authorized_keys.clone()) {
+                Ok(c) => {
+                    log::info!("clipboard sharing enabled on port {clipboard_port}");
+                    Some(c)
+                }
+                Err(e) => {
+                    log::warn!("clipboard sharing disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            log::info!("clipboard sharing disabled by config");
+            None
+        };
+
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
@@ -140,6 +163,8 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
+            #[cfg(feature = "clipboard")]
+            clipboard,
         };
         Ok(service)
     }
@@ -318,6 +343,8 @@ impl Service {
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
                     self.emulation.send_leave_event(incoming.addr);
+                    #[cfg(feature = "clipboard")]
+                    self.send_clipboard_to_incoming(incoming.addr);
                 }
             }
             ICaptureEvent::CaptureDisabled => {
@@ -331,6 +358,8 @@ impl Service {
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
                 self.spawn_hook_command(handle);
+                #[cfg(feature = "clipboard")]
+                self.send_clipboard_to_client(handle);
             }
         }
     }
@@ -587,5 +616,24 @@ impl Service {
                 Err(e) => log::warn!("{cmd}: {e}"),
             }
         });
+    }
+
+    #[cfg(feature = "clipboard")]
+    fn send_clipboard_to_client(&self, handle: ClientHandle) {
+        if let Some(ref clipboard) = self.clipboard {
+            if let Some(ips) = self.client_manager.get_ips(handle) {
+                let port =
+                    self.client_manager.get_port(handle).unwrap_or(lan_mouse_ipc::DEFAULT_PORT) + 1;
+                let target_ips: Vec<std::net::IpAddr> = ips.into_iter().collect();
+                clipboard.send_clipboard_to(target_ips, port);
+            }
+        }
+    }
+
+    #[cfg(feature = "clipboard")]
+    fn send_clipboard_to_incoming(&self, addr: std::net::SocketAddr) {
+        if let Some(ref clipboard) = self.clipboard {
+            clipboard.send_clipboard_to_addr(addr);
+        }
     }
 }
