@@ -45,12 +45,16 @@ fn read_clipboard_wayland() -> Option<String> {
 }
 
 #[cfg(feature = "wayland_clipboard")]
-fn write_clipboard_wayland(text: String) {
+fn write_clipboard_wayland(text: &str) -> bool {
     use wl_clipboard_rs::copy::{MimeType, Options, Source};
 
     let opts = Options::new();
-    if let Err(e) = opts.copy(Source::Bytes(text.into_bytes().into()), MimeType::Text) {
-        log::warn!("wayland clipboard write failed: {e}");
+    match opts.copy(Source::Bytes(text.as_bytes().to_vec().into()), MimeType::Text) {
+        Ok(()) => true,
+        Err(e) => {
+            log::debug!("wayland clipboard write failed: {e}");
+            false
+        }
     }
 }
 
@@ -109,18 +113,17 @@ fn read_clipboard() -> Option<String> {
 /// Write text to the system clipboard, trying Wayland first, then X11.
 fn write_clipboard(text: String) {
     #[cfg(feature = "wayland_clipboard")]
-    {
-        write_clipboard_wayland(text);
+    if write_clipboard_wayland(&text) {
         return;
     }
     #[cfg(feature = "x11_clipboard")]
     {
         write_clipboard_x11(text);
-        #[allow(unreachable_code)]
         return;
     }
     #[allow(unreachable_code)]
     {
+        let _ = text;
         log::warn!("no clipboard backend available");
     }
 }
@@ -280,18 +283,6 @@ fn encode_clipboard(text: &str) -> Vec<u8> {
     buf
 }
 
-/// Decode a length-prefixed clipboard message.
-fn decode_clipboard(data: &[u8]) -> Option<String> {
-    if data.len() < 4 {
-        return None;
-    }
-    let len = u32::from_be_bytes(data[..4].try_into().ok()?) as usize;
-    if data.len() < 4 + len {
-        return None;
-    }
-    String::from_utf8(data[4..4 + len].to_vec()).ok()
-}
-
 // ── ClipboardService ───────────────────────────────────────────────────
 
 /// Main clipboard service: spawns a TCP/TLS listener and provides
@@ -397,15 +388,25 @@ async fn handle_incoming(
     peer_addr: SocketAddr,
 ) -> Result<(), ClipboardError> {
     let mut tls_stream = acceptor.accept(stream).await?;
-    let mut buf = vec![0u8; 4 + MAX_CLIPBOARD_SIZE];
-    let n = tls_stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
-    }
-    let text = decode_clipboard(&buf[..n])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid clipboard data"))?;
-    log::info!("clipboard: received {} bytes from {peer_addr}", text.len());
 
+    // Read 4-byte length prefix
+    let mut len_buf = [0u8; 4];
+    tls_stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_CLIPBOARD_SIZE {
+        return Err(ClipboardError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("clipboard data too large: {len} bytes"),
+        )));
+    }
+
+    // Read exact payload
+    let mut payload = vec![0u8; len];
+    tls_stream.read_exact(&mut payload).await?;
+    let text = String::from_utf8(payload)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+
+    log::info!("clipboard: received {} bytes from {peer_addr}", text.len());
     tokio::task::spawn_blocking(move || write_clipboard(text))
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
@@ -414,27 +415,34 @@ async fn handle_incoming(
 
 // ── Sender ─────────────────────────────────────────────────────────────
 
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Read clipboard and validate size. Returns None if empty or too large.
+async fn read_and_validate_clipboard() -> Result<Option<String>, ClipboardError> {
+    let text = tokio::task::spawn_blocking(read_clipboard)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    match text {
+        None => {
+            log::debug!("clipboard: nothing to send (empty)");
+            Ok(None)
+        }
+        Some(t) if t.len() > MAX_CLIPBOARD_SIZE => {
+            log::info!("clipboard: content too large ({} bytes), skipping", t.len());
+            Ok(None)
+        }
+        other => Ok(other),
+    }
+}
+
 async fn send_clipboard(
     connector: TlsConnector,
     target_ips: Vec<IpAddr>,
     port: u16,
 ) -> Result<(), ClipboardError> {
-    let text = tokio::task::spawn_blocking(read_clipboard)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-
-    let Some(text) = text else {
-        log::debug!("clipboard: nothing to send (empty)");
+    let Some(text) = read_and_validate_clipboard().await? else {
         return Ok(());
     };
-
-    if text.len() > MAX_CLIPBOARD_SIZE {
-        log::info!(
-            "clipboard: content too large ({} bytes), skipping",
-            text.len()
-        );
-        return Ok(());
-    }
 
     for ip in target_ips {
         let addr = SocketAddr::new(ip, port);
@@ -454,23 +462,9 @@ async fn send_clipboard_to_addr(
     connector: TlsConnector,
     addr: SocketAddr,
 ) -> Result<(), ClipboardError> {
-    let text = tokio::task::spawn_blocking(read_clipboard)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-
-    let Some(text) = text else {
-        log::debug!("clipboard: nothing to send (empty)");
+    let Some(text) = read_and_validate_clipboard().await? else {
         return Ok(());
     };
-
-    if text.len() > MAX_CLIPBOARD_SIZE {
-        log::info!(
-            "clipboard: content too large ({} bytes), skipping",
-            text.len()
-        );
-        return Ok(());
-    }
-
     do_send(connector, addr, &text).await
 }
 
@@ -479,7 +473,9 @@ async fn do_send(
     addr: SocketAddr,
     text: &str,
 ) -> Result<(), ClipboardError> {
-    let stream = TcpStream::connect(addr).await?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "clipboard connect timeout"))??;
     let server_name = ServerName::try_from("ignored").expect("valid server name");
     let mut tls_stream = connector.connect(server_name, stream).await?;
     let encoded = encode_clipboard(text);
