@@ -67,9 +67,13 @@ rustls = { version = "0.23.12", default-features = false, features = [
 ] }
 rcgen = "0.13.1"
 sha2 = "0.10.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.148"
+wl-clipboard-rs = { version = "0.9", optional = true }
+x11-clipboard = { version = "0.9", optional = true }
 
 [features]
 default = [
@@ -81,6 +85,7 @@ default = [
     "libei_emulation",
     "rdp_emulation",
     "x11_emulation",
+    "clipboard",
 ]
 gtk = ["dep:lan-mouse-gtk"]
 layer_shell_capture = ["input-capture/layer_shell"]
@@ -90,6 +95,9 @@ libei_emulation = ["input-event/libei", "input-emulation/libei"]
 wlroots_emulation = ["input-emulation/wlroots"]
 x11_emulation = ["input-emulation/x11"]
 rdp_emulation = ["input-emulation/remote_desktop_portal"]
+clipboard = ["wayland_clipboard", "x11_clipboard", "dep:tokio-rustls", "dep:rustls-pemfile"]
+wayland_clipboard = ["dep:wl-clipboard-rs"]
+x11_clipboard = ["dep:x11-clipboard"]
 
 [package.metadata.bundle]
 name = "Lan Mouse"
