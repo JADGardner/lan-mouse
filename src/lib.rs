@@ -6,6 +6,8 @@ mod connect;
 mod crypto;
 mod dns;
 mod emulation;
+#[cfg(feature = "clipboard")]
+pub(crate) mod clipboard;
 pub mod emulation_test;
 mod listen;
 pub mod service;
