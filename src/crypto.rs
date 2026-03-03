@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use webrtc_dtls::crypto::Certificate;
 
+#[cfg(feature = "clipboard")]
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
@@ -32,6 +35,20 @@ pub fn generate_fingerprint(cert: &[u8]) -> String {
 pub fn certificate_fingerprint(cert: &Certificate) -> String {
     let certificate = cert.certificate.first().expect("certificate missing");
     generate_fingerprint(certificate)
+}
+
+/// Convert a webrtc_dtls Certificate to rustls-compatible DER types.
+/// Parses the PEM serialization to extract certificate chain and private key.
+#[cfg(feature = "clipboard")]
+pub fn to_rustls_cert(
+    cert: &Certificate,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Error> {
+    let pem = cert.serialize_pem();
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = rustls_pemfile::private_key(&mut pem.as_bytes())?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key in PEM"))?;
+    Ok((certs, key))
 }
 
 /// load certificate from file
