@@ -6,6 +6,10 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# enable clipboard sharing between devices (default: true)
+# clipboard data is sent over TCP/TLS on port+1 (default: 4243)
+# clipboard_sharing = true
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]
